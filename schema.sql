@@ -82,6 +82,13 @@ CREATE TABLE IF NOT EXISTS orders (
     delivery_point geography(Point, 4326),
     delivery_address text NOT NULL DEFAULT '',
     estimated_total_paise bigint,
+    items_subtotal_paise bigint CHECK (items_subtotal_paise >= 0),
+    platform_fee_paise bigint NOT NULL DEFAULT 0 CHECK (platform_fee_paise >= 0),
+    delivery_fee_paise bigint NOT NULL DEFAULT 0 CHECK (delivery_fee_paise >= 0),
+    payment_method text NOT NULL DEFAULT 'cash_on_delivery'
+        CHECK (payment_method IN ('cash_on_delivery')),
+    payment_status text NOT NULL DEFAULT 'pending'
+        CHECK (payment_status IN ('pending', 'paid', 'failed', 'refunded')),
     estimated_delivery_minutes integer,
     estimated_route_distance_m integer,
     delivery_window tstzrange,

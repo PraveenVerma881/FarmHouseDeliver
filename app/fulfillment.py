@@ -26,12 +26,6 @@ def haversine_metres(a: tuple[float, float], b: tuple[float, float]) -> int:
     return int(2 * 6_371_000 * math.asin(math.sqrt(h)))
 
 
-def estimate_delivery(distance_metres: int) -> int:
-    """Conservative city-speed estimate when no road matrix server is configured."""
-    road_metres = distance_metres * 1.3
-    return max(15, int(road_metres / (25_000 / 60)) + 15)
-
-
 async def quote_basket(connection: asyncpg.Connection, cart: dict[str, str], latitude: float | None, longitude: float | None, *, lock: bool = False) -> dict:
     """Select nearby offer slices and calculate an indicative basket and ETA."""
     plans: list[dict] = []
@@ -44,7 +38,7 @@ async def quote_basket(connection: asyncpg.Connection, cart: dict[str, str], lat
         remaining = Decimal(quantity_raw)
         if not remaining.is_finite() or remaining <= 0:
             continue
-        sql = """SELECT o.id offer_id,o.farm_id,o.product_id,o.available_quantity,o.unit,o.unit_price_paise,
+        sql = """SELECT o.id offer_id,o.farm_id,o.product_id,o.available_quantity,o.unit,o.unit_price_paise,o.ready_at,
                          f.name farm_name,ST_Y(f.location::geometry) farm_lat,ST_X(f.location::geometry) farm_lon
                   FROM produce_offers o JOIN farms f ON f.id=o.farm_id JOIN products p ON p.id=o.product_id
                   WHERE o.product_id=$1 AND o.unit=p.default_unit AND o.status='available' AND o.harvest_date>=CURRENT_DATE AND o.available_quantity>0
@@ -69,19 +63,31 @@ async def quote_basket(connection: asyncpg.Connection, cart: dict[str, str], lat
             missing.append(f"{product_name or product_id}: {remaining} not currently offered")
         plans.append({"product_id":product_id,"quantity":Decimal(quantity_raw),"selected":selected,"missing":remaining})
     distance=0
+    travel_minutes=0
+    provider="Location required for delivery estimate"
     if latitude is not None and longitude is not None and path:
         customer=(latitude,longitude)
-        # Use nearest pickup as the dispatch origin, then estimate the sequence
+        # Build a simple pre-order route; exact stop sequencing is done after confirmations.
+        path=list(dict.fromkeys(path))
         path.sort(key=lambda point:haversine_metres(point,customer))
-        distance=sum(haversine_metres(a,b) for a,b in zip(path,path[1:]))+haversine_metres(path[-1],customer)
+        locations=path+[customer]
+        times,metres,provider=await road_matrices(locations)
+        distance=sum(metres[i][i+1] for i in range(len(locations)-1))
+        travel_minutes=sum(times[i][i+1] for i in range(len(locations)-1))
     base_fee=int(os.getenv("DELIVERY_BASE_FEE_PAISE","3000"))
     per_km=int(os.getenv("DELIVERY_PER_KM_PAISE","500"))
+    platform_fixed=int(os.getenv("PLATFORM_FEE_FIXED_PAISE","0"))
+    platform_bps=int(os.getenv("PLATFORM_FEE_BPS","0"))
+    if min(base_fee,per_km,platform_fixed,platform_bps)<0 or platform_bps>5000:
+        raise ValueError("Fee configuration must be non-negative and platform fee cannot exceed 50%")
     delivery_fee=base_fee+((distance*per_km+999)//1000 if distance else 0)
-    return {"plans":plans,"items_paise":total_paise,"delivery_fee_paise":delivery_fee,
-            "total_paise":total_paise+delivery_fee if all_priced and not missing else None,
-            "distance_metres":distance,"eta_minutes":estimate_delivery(distance)+60 if distance else None,
+    platform_fee=platform_fixed+((total_paise*platform_bps+9999)//10000)
+    total=total_paise+platform_fee+delivery_fee if all_priced and not missing else None
+    return {"plans":plans,"items_paise":total_paise,"platform_fee_paise":platform_fee,
+            "delivery_fee_paise":delivery_fee,"total_paise":total,
+            "distance_metres":distance,"eta_minutes":travel_minutes+60 if distance else None,
             "all_priced":all_priced,"missing":missing,
-            "provider":"OSRM road estimate" if os.getenv("ROUTING_BASE_URL") else "Development ETA estimate (1.3x straight-line distance at 25 km/h)"}
+            "provider":provider}
 
 
 async def road_matrices(locations: list[tuple[float, float]]) -> tuple[list[list[int]], list[list[int]], str]:

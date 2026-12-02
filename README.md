@@ -10,11 +10,12 @@ events for background work.
   `geography(Point, 4326)` values. Request coordinates are latitude/longitude;
   PostGIS point construction deliberately uses longitude first.
 - Parcel intersection search using GeoJSON polygons and the parcel GiST index.
-- Operations-created vendor commitments and idempotent vendor confirmations,
-  including shortfalls and readiness times.
-- Idempotent order intake. Order, lines, and `order.received` outbox event are
-  committed in one database transaction. Availability is not decremented at
-  checkout; vendor commitments belong to the sourcing workflow.
+- Operations/API vendor commitments and idempotent vendor confirmations,
+  including shortfalls and readiness times; storefront orders use automatic
+  inventory reservation instead of waiting for separate vendor approval.
+- Idempotent storefront order intake. Order, lines, inventory reservations,
+  confirmed supply rows, and `order.received` outbox event are committed in one
+  database transaction. A route is queued when the order has a delivery point.
 - Asynchronous planning-job submission and status lookup. The API persists a
   validated routing problem and `planning.requested` outbox event; the separate
   OR-Tools worker solves without blocking the HTTP request.
@@ -26,18 +27,25 @@ events for background work.
 - Idempotent driver accept/decline responses, persisted so accepted work informs
   future allocation fairness.
 - Idempotent driver events with an event history and current stop status.
+- Driver-controlled GPS sharing for accepted routes; customers can view recent
+  driver position only on their own active order.
+- Durable email/SMS order notifications dispatched by the worker with retries
+  when SMTP or Twilio is configured.
+- Checkout fee breakdown, cash-on-delivery collection state, and optional
+  Razorpay checkout with server-side signature verification and signed webhooks.
 - A Python server-rendered storefront at `/ui`, styled around the supplied
   FarmFresh reference. Visitors can browse and build a bag before signing in;
   checkout requires a customer account. Customers can type a delivery address
   or share a browser location pin, with delivery timing planned by operations.
-- Farmers and vendors can add produce, stock, and prices, answer automatically
-  created order commitments, and upload photos. Drivers receive complete route
-  offers, can accept or decline, view stop maps, and record delivery events.
+- Farmers and vendors maintain their available stock and prices and upload
+  photos. Storefront checkout reserves matching stock and confirms supply from
+  live inventory automatically. Drivers receive route offers, can accept or
+  decline, view stop maps, and record delivery events.
   Operations can review orders, demand, supply, quality, and team accounts.
 - Sourcing, route-job creation, driver pay offers, and driver reoffers run from
   order and vendor events without pasting planning JSON. Checkout shows an
   estimated basket price and arrival time when location and seller prices exist.
-  Address lookup requires an operator-configured `GEOCODER_URL`; road matrices
+  Checkout can resolve a typed address through `GEOCODER_URL`; road matrices
   require an OSRM-compatible `ROUTING_BASE_URL`. Without road routing, local
   development uses a labelled straight-line ETA estimate.
 - The first platform owner can be created at `/ui/setup` without SQL. In
@@ -55,8 +63,8 @@ events for background work.
 4. Set `DATABASE_URL` and `API_KEY` from `.env.example` in the shell.
 5. Apply `migrations/001_route_solver.sql` if upgrading a database created from
   an earlier version of this MVP.
-6. Apply `migrations/002_fair_pricing_allocation.sql` to add pay-quote and
-  driver-allocation audit tables.
+6. Apply `migrations/002_fair_pricing_allocation.sql` when upgrading an earlier
+  schema version to add allocation/pay audit tables.
 7. Apply `migrations/003_platform_operations.sql` for quality, farm photos, and
    order lifecycle history.
 8. Apply `migrations/004_frontend_accounts.sql` for role accounts and login challenges.
@@ -66,9 +74,13 @@ events for background work.
     addresses, order estimates, and vendor-to-order links.
 11. Apply `migrations/007_vendor_role_constraint.sql` when upgrading a database
     whose `platform_users` role constraint predates the vendor role.
-12. From this directory run `uvicorn app.main:app --reload`.
-13. In a separate process, run `python -m app.worker` to process planning jobs.
-14. Open `/ui` for the storefront, `/docs` for the API contract, and `/health` to
+12. Apply `migrations/008_customer_checkout_fees_and_cod.sql` to add checkout fee
+    breakdown and cash-on-delivery payment status fields.
+13. Apply `migrations/009_payments_tracking_notifications.sql` for online
+    payment, live tracking, and notification delivery records.
+14. From this directory run `uvicorn app.main:app --reload`.
+15. In a separate process, run `python -m app.worker` to process planning jobs.
+16. Open `/ui` for the storefront, `/docs` for the API contract, and `/health` to
     check the database. See [README_RUN.md](README_RUN.md) for account setup and
     local OTP instructions.
 
@@ -221,7 +233,13 @@ proximity-graph papers do not optimize delivery routing.
 
 ## Before production
 
-Add OIDC role-based authorization, migrations, rate limits, request tracing,
-outbox publisher/worker processes, audit policy, retention controls, provider
-timeouts/circuit breakers, backups/restore tests, and operational dashboards.
-Tune indexes from representative `EXPLAIN (ANALYZE, BUFFERS)` results.
+This is a production-oriented prototype, not a proven high-scale marketplace.
+Before serving real customers, configure HTTPS, managed geocoding/routing,
+Razorpay production keys and refund operations, SMTP/Twilio, Redis HA, stronger
+authentication and role policies, rate limits, request tracing, audit and
+retention policies, provider circuit breakers, backups/restore tests, and
+operational dashboards. Payment capture verification and refund status
+webhooks are implemented; refund initiation is not. Move farm photo bytes to
+object storage. Tune indexes from representative `EXPLAIN (ANALYZE, BUFFERS)`
+results and load/failure test the API, worker, PostgreSQL, Redis, and routing
+provider before scaling them.

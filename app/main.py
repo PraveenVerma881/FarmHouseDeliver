@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.db import get_connection, open_pool
+from app.cache import open_cache
 from app.allocation import solve_fair_allocation
 from app.pricing import calculate_pay_quote
 from app.schemas import (
@@ -37,9 +38,12 @@ from app.schemas import (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.db_pool = await open_pool()
+    app.state.cache = await open_cache()
     try:
         yield
     finally:
+        if app.state.cache is not None:
+            await app.state.cache.aclose()
         await app.state.db_pool.close()
 
 
