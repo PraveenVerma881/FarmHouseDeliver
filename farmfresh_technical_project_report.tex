@@ -1,0 +1,348 @@
+\documentclass[12pt,a4paper]{article}
+
+% ---------- Page and typography ----------
+\usepackage[a4paper,margin=0.92in,headheight=15pt]{geometry}
+\usepackage{fontspec}
+\usepackage[english, bidi=basic, provide=*]{babel}
+\babelprovide[import, onchar=ids fonts]{english}
+\babelfont{rm}{Noto Sans}
+\babelfont{tt}{Noto Sans Mono}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage[table]{xcolor}
+\usepackage{caption}
+\usepackage{url}
+\usepackage{hyperref}
+
+\definecolor{farmgreen}{HTML}{20543B}
+\definecolor{farmblue}{HTML}{174B78}
+\definecolor{muted}{HTML}{53616B}
+\definecolor{tintgreen}{HTML}{F2F7F4}
+\definecolor{bordergray}{HTML}{CBD5E1}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=farmblue,
+  urlcolor=farmblue,
+  citecolor=farmblue,
+  pdftitle={FarmFresh: Fresh Produce Fulfillment Platform},
+  pdfauthor={Praveen Kumar Verma, Aayush Kumar, Ayush Khelwal}
+}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6.5pt}
+\linespread{1.15}
+\renewcommand{\arraystretch}{1.24}
+
+\setlist[itemize]{leftmargin=1.35em,itemsep=3pt,topsep=4pt}
+\setlist[enumerate]{leftmargin=1.55em,itemsep=3pt,topsep=4pt}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\titleformat{\section}{\Large\bfseries\color{farmgreen}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\large\bfseries\color{farmblue}}{\thesubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{15pt}{6pt}
+\titlespacing*{\subsection}{0pt}{11pt}{4pt}
+
+\captionsetup{font=small,labelfont=bf,skip=6pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small FarmFresh | Technical Project Report}
+\rhead{\small December 2026}
+\cfoot{\thepage}
+\setlength{\headsep}{18pt}
+
+\title{\vspace{-0.8cm}\Huge\bfseries\color{farmgreen}FarmFresh\\[6pt]
+\Large Fresh Produce Fulfillment Platform\\[8pt]
+\normalsize Technical Project Report}
+\author{Praveen Kumar Verma \and Aayush Kumar \and Ayush Khelwal}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-0.3cm}
+
+\begin{abstract}
+FarmFresh is a web-based marketplace that coordinates fresh-produce orders across customers, farms, delivery drivers and platform operations. The implementation combines a FastAPI application, PostgreSQL/PostGIS persistence, an asynchronous planning worker and Google OR-Tools. Customers browse produce and place orders; available stock is reserved transactionally; delivery routes are planned in the background; eligible drivers receive time-limited offers; and customers follow persisted order progress. This report summarizes the implemented workflows, architecture, allocation logic, data design and evaluation scope. External routing, geocoding, payment and messaging services are configurable integrations, not bundled guarantees. The system is a modular application backed by a single authoritative database; production readiness and performance at scale have not been established by the supplied evidence.
+\end{abstract}
+
+\textbf{Keywords:} FarmFresh, produce marketplace, inventory reservation, PostGIS, vehicle routing, driver allocation, FastAPI
+
+\section{Project Overview}
+Fresh-produce delivery requires more than a product catalogue. Unlike non-perishable e-commerce, agricultural fulfillment must reconcile dynamic harvest availability, geographically distributed pickup points, short freshness windows, and multi-stop vehicle routing before a customer order can be completed reliably. A completed order depends on accurate farm stock, a valid delivery location, feasible pickup and delivery routes, an available driver, and clear progress updates across every participant. FarmFresh brings these steps into one unified workflow.
+
+\subsection{Project Objectives}
+The platform was designed around five core engineering goals:
+\begin{itemize}
+  \item Provide separate customer, farmer/vendor, driver and operations workspaces backed by role-based access control.
+  \item Match orders to available farm offers and reserve stock transactionally without overselling under concurrent checkout requests.
+  \item Plan pickup and delivery stops using road-matrix travel times, vehicle load capacities, and perishability constraints.
+  \item Discover eligible drivers within expanding spatial radii, calculate a transparent compensation offer, and reassign work automatically after rejection or expiry.
+  \item Persist order, payment, delivery, and notification events in an auditable database log for end-to-end traceability.
+\end{itemize}
+
+\subsection{Implementation Boundary}
+The repository contains a Python modular monolith and a separately executed background worker process. Every domain module—storefront browsing, checkout validation, route optimization, driver matching, payment verification, and administrative review—shares a single PostgreSQL/PostGIS database schema. The codebase does not contain deployed microservices, distributed message brokers such as Kafka, Kubernetes orchestration manifests, a native mobile application, or benchmark evidence for production-scale throughput.
+
+\section{System Architecture}
+Figure~\ref{fig:architecture} outlines the major application roles, synchronous request paths, and asynchronous background services. FastAPI handles REST API endpoints and server-rendered browser pages. PostgreSQL with PostGIS serves as the single system of record. The background worker (\texttt{app.worker}) polls durable job queues and processes route-planning, offer-reassignment, and notification tasks after the originating request transaction has committed. Redis is optional and is used solely as a read cache; it is never used to authorize inventory reservations or payment state transitions.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox{0.92\textwidth}{\centering\vspace{1.2cm}
+  \textbf{System Architecture Diagram Placeholder (\texttt{farmfresh\_architecture.png})}\\[6pt]
+  \small Browser Workspaces (Customer, Farmer, Driver, Operations) $\rightarrow$ FastAPI Application Layer $\rightarrow$ PostgreSQL / PostGIS (Authoritative Store \& Outbox) $\leftrightarrow$ Asynchronous Worker (\texttt{app.worker} + Google OR-Tools) $\leftrightarrow$ Optional External Adapters (OSRM, Geocoder, Razorpay, SMTP/Twilio)
+  \vspace{1.2cm}}}
+  \caption{FarmFresh system architecture and end-to-end order flow.}
+  \label{fig:architecture}
+\end{figure}
+
+\subsection{Technology Stack}
+Table~\ref{tab:tech-stack} summarizes the software components and external integrations present in the repository.
+
+\begin{table}[htbp]
+\small
+\begin{tabularx}{\textwidth}{@{}p{0.22\textwidth}YY@{}}
+\toprule
+\textbf{Layer} & \textbf{Technology} & \textbf{Responsibility} \\
+\midrule
+Application & Python, FastAPI, Pydantic & REST endpoints, schema validation, session authentication and browser routes. \\
+Persistence & PostgreSQL, PostGIS, \texttt{asyncpg} & Transactional records, spatial radius queries, event history and job state. \\
+Optimization & Google OR-Tools & Pickup/delivery vehicle routing and CP-SAT driver allocation. \\
+Background work & \texttt{app.worker} & Route-planning jobs, offer expiry retries and queued notifications. \\
+Integrations & OSRM-compatible routing, geocoder, Razorpay, SMTP/Twilio & Optional road distance matrices, address resolution, payments and messaging. \\
+Cache & Redis (optional) & Shared read cache for selected catalogue queries; database remains authoritative. \\
+Frontend & Server-rendered HTML, CSS and browser JavaScript & Storefront, role dashboards, forms and live customer order tracking. \\
+\bottomrule
+\end{tabularx}
+\caption{Technology stack and component responsibilities used in the repository.}
+\label{tab:tech-stack}
+\end{table}
+
+\subsection{Module Decomposition}
+To maintain separation of concerns within the modular monolith, domain responsibilities are partitioned across dedicated Python modules under \texttt{app/}:
+\begin{itemize}
+  \item \textbf{Web and API Surface (\texttt{app/ui.py} and API routers):} Renders HTML templates for each user persona, validates incoming form submissions, and exposes JSON endpoints for live status polling and driver telemetry updates.
+  \item \textbf{Fulfillment Orchestration (\texttt{app/fulfillment.py}):} Coordinates multi-item cart validation, atomic stock decrements, farm commitment creation, and initial planning job enqueueing.
+  \item \textbf{Vehicle Routing (\texttt{app/optimizer.py}):} Translates database order lines and farm coordinates into pickup--delivery pairs and invokes the OR-Tools routing solver.
+  \item \textbf{Driver Discovery and Allocation (\texttt{app/driver\_allocation.py} and \texttt{app/allocation.py}):} Queries PostGIS for nearby active drivers, computes compensation quotes, and solves bipartite task--driver matching via CP-SAT.
+  \item \textbf{Background Execution (\texttt{app/worker.py}):} Runs continuous polling loops with row-level locking to process pending planning jobs, expire unanswered driver offers, and dispatch queued alerts.
+\end{itemize}
+
+\section{Core End-to-End Workflow}
+\subsection{Order Placement and Inventory Reservation}
+Customers browse active produce offers, add items from one or more farms to a shopping cart, and provide either a street address or browser geolocation coordinates. During checkout, the backend opens a database transaction and locks the target produce offer rows so that prices and available quantities are re-verified atomically.
+
+Inside that single transaction, the system creates the order header and order lines, decrements the available stock on each produce offer, records farm-level supply commitments, and writes durable event and planning job records. Locking the offer rows during checkout prevents two concurrent customer checkouts from claiming the same remaining inventory.
+
+Farmers maintain their own offer quantities, unit prices, and harvest availability through the vendor workspace. On the standard storefront checkout path, sufficient listed stock is reserved automatically without requiring manual per-order farmer approval. If supply becomes short or inconsistent in commitment-based workflows, the order transitions to an operations review state rather than failing silently or proceeding with unfulfilled items.
+
+\subsection{Route Planning and Fulfillment Execution}
+Once supply commitments and a validated customer delivery point exist, the application enqueues a route-planning job. The background worker claims the job, constructs paired pickup stops (at participating farms) and delivery stops (at customer drop-off coordinates), and requests a road-distance and travel-duration matrix from the configured OSRM-compatible routing provider.
+
+Using this matrix, the route solver computes a feasible stop sequence and estimated arrival windows, which are then persisted as route stop records. If an external road-matrix provider is unavailable or unconfigured in a local environment, a development fallback estimates distances directly from geographic coordinates; however, coordinate-based straight-line estimates do not reflect actual road networks and are not suitable for production ETAs.
+
+\subsection{Actor Responsibilities}
+Table~\ref{tab:roles} details the user and system roles across the platform lifecycle.
+
+\begin{table}[htbp]
+\small
+\begin{tabularx}{\textwidth}{@{}p{0.18\textwidth}Y Y@{}}
+\toprule
+\textbf{Role} & \textbf{Primary actions} & \textbf{System responsibility} \\
+\midrule
+Customer & Browse catalogue, checkout, pay and track delivery & Enforce stock validation, expose lifecycle stages and mask raw driver GPS. \\
+Farmer/vendor & Maintain farm offers, stock levels, prices and photos & Keep catalogue supply current and expose active reservations/commitments. \\
+Driver & Set dispatch location, review offer, accept/decline, update stops and share GPS & Filter feasible tasks, issue time-limited offers and record stop transitions. \\
+Operations & Review partner applications, orders, logistics and reports & Approve farmer/driver onboarding and resolve fulfillment exceptions. \\
+Worker & No direct user interaction & Execute route planning, offer expiration retries and notification delivery. \\
+\bottomrule
+\end{tabularx}
+\caption{Operational responsibilities of the platform actors.}
+\label{tab:roles}
+\end{table}
+
+\section{Route Optimization}
+The route planner models farm pickups and customer deliveries as paired stops within a capacitated pickup-and-delivery problem with time windows (PDPTW). Using Google OR-Tools \texttt{RoutingModel}, the solver constructs an initial feasible tour via a path-cheapest-arc heuristic and refines it using guided local search within a bounded runtime budget.
+
+\subsection{Operational Constraints Modeled}
+To ensure that generated routes respect physical vehicle limits and agricultural shelf-life requirements, the optimizer enforces five primary constraints:
+\begin{enumerate}
+  \item \textbf{Vehicle Load Capacity:} Order quantities and vehicle payload limits are scaled into integer units so cumulative load along any route segment never exceeds vehicle capacity.
+  \item \textbf{Pickup-Before-Delivery Precedence:} Every farm pickup index is strictly ordered before its corresponding customer delivery index, and both stops are constrained to the same vehicle route.
+  \item \textbf{Service Times and Time Windows:} Each stop incorporates configurable loading/unloading service durations alongside customer and farm operating windows.
+  \item \textbf{Driver Shift Limits:} Total route duration, including transit and service times, is bounded by the maximum shift duration configured for active fleet profiles.
+  \item \textbf{Freshness Transit Cap:} Maximum elapsed transit time between farm pickup and customer drop-off is constrained to protect perishable produce quality.
+\end{enumerate}
+
+The solver searches for a feasible, cost-effective route within its configured time limit rather than guaranteeing a globally optimal tour. Realistic route quality depends directly on the availability of an accurate road travel-time matrix and verified farm and customer coordinates.
+
+\section{Automatic Driver Discovery and Allocation}
+Driver allocation begins automatically after route planning succeeds. Rather than searching around the customer's delivery address, the spatial search is anchored at the route's first farm pickup coordinate so that approach deadhead distance is minimized. The initial search radius defaults to 5~km and expands exponentially in successive passes up to a default ceiling of 50~km. Both thresholds are environment-configurable.
+
+\subsection{Eligibility Filtering and Offer Creation}
+Before a driver can be considered for a planned route, the discovery query enforces a strict set of eligibility rules:
+\begin{itemize}
+  \item The driver profile and associated vehicle must both hold active status flags.
+  \item The driver must have available concurrent task capacity and a vehicle payload limit sufficient for the route's peak load.
+  \item A valid geographic coordinate must exist: a recent live GPS update (up to 15~minutes old) is preferred, falling back to the driver's saved home or dispatch coordinate.
+  \item Estimated approach travel time from the driver's current position to the first pickup must fit within the driver's remaining shift window.
+  \item Drivers who have already declined the same route or currently hold an unexpired pending offer are excluded.
+\end{itemize}
+
+For each eligible candidate, the service estimates approach distance and duration and calculates a rate-card compensation quote comprising base pay, distance reimbursement, and stop components. The current automatic path uses a heuristic estimate of response time and a composite fit score rather than a trained machine-learning acceptance predictor. Once selected, the offer is persisted with its compensation quote, route metrics, and expiration timestamp (defaulting to 180~seconds).
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox{0.92\textwidth}{\centering\vspace{1.1cm}
+  \textbf{Driver Discovery and Reassignment Diagram Placeholder (\texttt{driver\_pipeline.png})}\\[6pt]
+  \small Planned Route Ready $\rightarrow$ PostGIS Radius Search (5~km $\rightarrow$ 50~km) $\rightarrow$ Eligibility \& Shift Filter $\rightarrow$ Compensation Quoting $\rightarrow$ CP-SAT Selection $\rightarrow$ Timed Offer (180~s) $\rightarrow$ Accept (Lock Assignment) or Decline/Expire (Re-queue After 30~s)
+  \vspace{1.1cm}}}
+  \caption{Driver discovery, compensation quoting, offer response and reassignment pipeline.}
+  \label{fig:driver-pipeline}
+\end{figure}
+
+\subsection{Fair Allocation with CP-SAT}
+When multiple routes and eligible drivers are evaluated concurrently, the allocation module constructs candidate task--driver pairs and solves a constrained optimization model using Google OR-Tools CP-SAT. The objective function prioritizes overall task coverage first, ensuring that ready routes are matched whenever feasible, and then balances driver fit, offered compensation, estimated response time, and historical workload equity.
+
+Specifically, a fairness penalty incorporates each driver's accepted and completed task count over the preceding seven days so that high-frequency drivers do not monopolize new dispatches when comparable peers are available. Per-driver capacity constraints bound the maximum number of tasks assigned in a single allocation round.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\parbox{0.92\textwidth}{\centering\vspace{1.1cm}
+  \textbf{CP-SAT Fair Allocation Diagram Placeholder (\texttt{fair\_allocation.png})}\\[6pt]
+  \small Candidate Task--Driver Pairs + 7-Day Task History + Vehicle Capacity $\rightarrow$ OR-Tools CP-SAT Solver (Maximize Coverage + Fit $-$ Fairness Penalty) $\rightarrow$ Exclusive Pending Offer Generation
+  \vspace{1.1cm}}}
+  \caption{CP-SAT allocation logic and the factors used to balance coverage and fairness.}
+  \label{fig:fair-allocation}
+\end{figure}
+
+\subsection{Offer Lifecycle and Reassignment}
+The selected driver receives an exclusive offer rather than an immediately confirmed assignment. Upon acceptance, the backend locks the assignment and driver profile rows, increments the driver's active task count, binds the driver to the route stops, and records an acceptance event.
+
+If the driver explicitly declines the offer or allows the 180-second timer to lapse, the background worker marks the offer expired, records the driver's exclusion for that route, and returns the route to the allocation pool. If no eligible driver is found within the maximum search radius, the order remains in a pending-driver state and is retried automatically every 30~seconds by default.
+
+\section{Driver Tracking and Delivery Events}
+Once a route offer is accepted, the driver can explicitly enable live GPS sharing from the driver workspace. While sharing is active, periodic coordinate updates are persisted with server timestamps. The customer tracking view polls the authorized order endpoint every seven seconds by default to display live lifecycle progress.
+
+To protect driver privacy and safety, driver identity details and location coordinates are completely hidden prior to offer acceptance. Even after acceptance, the customer-facing tracking view exposes an approximate or smoothed progress indicator rather than an unrestricted raw telemetry stream.
+
+Through the driver dashboard, the driver records arrival, pickup completion, and delivery completion events at each stop. The backend validates stop ordering and updates persisted event logs. Once every delivery stop on the route reaches a terminal state (delivered or cancelled), the assignment is marked complete, the driver's active task capacity is released, and eligible orders transition to their final delivered state.
+
+\textbf{Customer-visible order progression:}
+\[
+\text{Order Placed} \rightarrow \text{Supply Confirmed} \rightarrow \text{Route Planning} \rightarrow \text{Driver Offer} \rightarrow \text{Driver Accepted} \rightarrow \text{Pickup} \rightarrow \text{Delivered}
+\]
+The user interface explicitly distinguishes between an outstanding driver offer awaiting confirmation and an accepted driver assignment en route to the farm.
+
+\section{Data Design and Reliability}
+PostgreSQL serves as the single authoritative data store across all platform workflows. Schema evolution is managed through sequential SQL migrations (\texttt{001} through \texttt{011}), which incrementally introduce automatic driver allocation tables, offer expiration tracking, pay quotes, spatial indexes, and customer-facing driver display names.
+
+\subsection{Core Schema Entities}
+Table~\ref{tab:schema-groups} organizes the relational tables into functional domains.
+
+\begin{table}[htbp]
+\small
+\begin{tabularx}{\textwidth}{@{}p{0.25\textwidth}Y@{}}
+\toprule
+\textbf{Domain Group} & \textbf{Primary Tables and Stored State} \\
+\midrule
+Identity and Access & \texttt{users}, role assignments, session records and partner onboarding applications. \\
+Catalogue and Supply & \texttt{farms}, land \texttt{parcels}, \texttt{products}, active \texttt{produce\_offers} and stock quantities. \\
+Orders and Commitments & \texttt{orders}, \texttt{order\_lines}, \texttt{vendor\_commitments} and atomic inventory reservations. \\
+Logistics and Fleet & \texttt{planning\_jobs}, \texttt{routes}, \texttt{route\_stops}, \texttt{driver\_profiles}, \texttt{vehicles} and \texttt{assignments}. \\
+Compensation and Billing & \texttt{driver\_pay\_quotes}, \texttt{payments} (amounts stored in integer paise) and refund logs. \\
+Audit and Messaging & \texttt{order\_events}, \texttt{notification\_deliveries} and idempotency key registries. \\
+\bottomrule
+\end{tabularx}
+\caption{Relational schema domains in PostgreSQL.}
+\label{tab:schema-groups}
+\end{table}
+
+\subsection{Spatial Indexing with PostGIS}
+Geographic coordinates for farms, customer delivery addresses, driver home bases, and live driver pings are stored as WGS84 \texttt{geography(Point, 4326)} values. Radius-based driver discovery relies on \texttt{ST\_DWithin} queries accelerated by GiST spatial indexes, ensuring accurate great-circle distance filtering in meters. Across all spatial constructors, longitude is passed as the X coordinate and latitude as the Y coordinate. Standard B-tree indexes support high-frequency lookups on order status, user ownership, and background job queues.
+
+\subsection{Consistency and Asynchronous Processing Patterns}
+To prevent race conditions and lost work without introducing external message brokers, the backend enforces five reliability mechanisms:
+\begin{itemize}
+  \item \textbf{Transactional Stock Reservation:} Produce offer rows are locked with \texttt{SELECT ... FOR UPDATE} inside the checkout transaction before available quantities are decremented.
+  \item \textbf{Idempotency Protection:} Critical order creation, payment verification, and driver stop-transition endpoints accept idempotency keys and request payload hashes to safely deduplicate retried client requests.
+  \item \textbf{Concurrent Worker Job Claiming:} Background workers poll \texttt{planning\_jobs} and notification queues using \texttt{FOR UPDATE SKIP LOCKED}, allowing multiple worker instances to claim distinct jobs without lock contention.
+  \item \textbf{Transactional Outbox Events:} Domain state transitions and corresponding event/notification records are committed in the same database transaction, preventing lost downstream notifications if an application process restarts mid-request.
+  \item \textbf{Cache Isolation:} Redis acts strictly as an optional read cache. Any Redis timeout or connection failure degrades gracefully to a direct PostgreSQL query without affecting transactional correctness.
+\end{itemize}
+
+\section{Payments, Notifications and User Interface}
+\subsection{Checkout Billing and Payment Verification}
+Checkout itemizes the produce subtotal, platform service fee, and delivery fee. All monetary amounts are stored as exact integers in paise to eliminate floating-point rounding discrepancies. Two settlement modes are supported:
+\begin{itemize}
+  \item \textbf{Cash on Delivery (COD):} Orders are confirmed immediately upon inventory reservation, with physical cash collection reconciled later through the operations dashboard.
+  \item \textbf{Online Payment via Razorpay:} When configured, checkout creates a payment order and marks the order paid only after server-side cryptographic signature verification of the payment callback or signed webhook payload. While refund status events can be logged in the database, automated refund initiation and end-to-end financial reconciliation remain incomplete.
+\end{itemize}
+
+\subsection{Asynchronous Notifications}
+The background worker processes queued email and SMS notifications whenever SMTP or Twilio credentials are configured in the environment. Every delivery attempt is persisted in \texttt{notification\_deliveries} with status metadata; transient provider failures trigger exponential backoff retries. In deployments without configured messaging providers, notifications remain recorded in the database queue without external delivery.
+
+\subsection{Role-Based Browser Workspaces}
+The web frontend is served directly by Python route handlers mounted under \texttt{/ui}. Rather than maintaining a separate single-page React build or native mobile codebase, the platform uses server-rendered HTML templates enhanced with lightweight browser JavaScript for cart management, coordinate capture, and periodic status polling. Distinct interfaces are provided for:
+\begin{itemize}
+  \item \textbf{Customers:} Produce discovery, multi-farm cart checkout, order history, and live seven-second delivery tracking.
+  \item \textbf{Farmers/Vendors:} Listing creation, stock and price adjustments, product photo uploads, and incoming farm commitment views.
+  \item \textbf{Drivers:} Online/dispatch availability toggles, interactive route offer cards with countdown timers, stop-by-stop completion actions, and GPS sharing controls.
+  \item \textbf{Operations:} Platform KPI overview, order exception handling, live logistics monitoring, farmer/driver application approvals, and summary reporting.
+\end{itemize}
+
+\section{Testing and Evaluation}
+\subsection{Current Verification Scope}
+The repository includes an automated test suite covering API request contracts, vehicle route optimization constraints, fair compensation quoting, CP-SAT driver allocation, automatic offer expiration and reassignment, customer tracking privacy rules, farmer product validation, operations dashboard views, and workspace session authentication. These automated tests verify functional correctness across key workflow paths under controlled test fixtures.
+
+\subsection{Evaluation Gaps and Benchmarking Plan}
+No reproducible load-test benchmarks, latency percentile distributions, throughput metrics, code-coverage reports, or verified service-level objectives are included in the supplied project artifacts. Consequently, no quantitative performance or scalability claims are made in this report. Before production deployment, a systematic evaluation should measure:
+\begin{itemize}
+  \item \textbf{Checkout Concurrency:} Order success rates and zero-oversell invariants under high-contention simultaneous checkouts targeting scarce farm offers.
+  \item \textbf{Solver Scaling:} Route-solver execution times and solution feasibility as pickup/delivery stop counts and fleet sizes grow.
+  \item \textbf{Dispatch Dynamics:} Search radius expansion frequency, eligible-candidate counts per request, offer acceptance rates, and reassignment latency.
+  \item \textbf{Worker Queue Health:} Background job queue lag, notification retry rates, and external provider timeout handling.
+  \item \textbf{System Latency:} End-to-end API and PostgreSQL p50, p95, and p99 response times under representative sustained load.
+\end{itemize}
+
+\section{Limitations and Future Work}
+Table~\ref{tab:limitations} outlines the primary engineering limitations identified in the current implementation alongside concrete next steps toward production readiness.
+
+\begin{table}[htbp]
+\small
+\begin{tabularx}{\textwidth}{@{}p{0.29\textwidth}Y@{}}
+\toprule
+\textbf{Current limitation} & \textbf{Next engineering step} \\
+\midrule
+External services require manual configuration & Add sandbox integration suites and contract tests for geocoding, OSRM routing, Razorpay, SMTP and SMS adapters. \\
+Straight-line route fallback is approximate & Require a production road-matrix provider in live environments and clearly badge fallback estimates in the UI. \\
+Stock accuracy depends on manual farmer updates & Implement reservation expiration timers, stock reconciliation workflows, and inventory adjustment audit trails. \\
+Dispatch policy lacks large-scale field validation & Simulate dense driver pools, multi-task batching, shift-boundary edge cases, and repeated offer rejections. \\
+Refund workflow is incomplete & Build automated Razorpay refund initiation, webhook reconciliation, and operator dispute resolution tools. \\
+Observability and resilience are basic & Instrument structured metrics, distributed tracing, alerting rules, automated database backups, and load testing. \\
+Media and location data lack retention policies & Define GPS telemetry retention/consent rules and migrate uploaded farm photos from local disk to object storage. \\
+Demand insight uses a simple historical baseline & Evaluate statistical forecasting incorporating seasonality, stockouts, and weather before surfacing predictive insights. \\
+\bottomrule
+\end{tabularx}
+\caption{Known technical limitations and recommended engineering roadmap.}
+\label{tab:limitations}
+\end{table}
+
+\section{Conclusion}
+FarmFresh demonstrates an integrated, end-to-end fresh-produce fulfillment workflow within a clean modular architecture. Customers browse active farm inventory and place multi-item orders; checkout reserves stock atomically in PostgreSQL; an asynchronous worker plans capacitated pickup-and-delivery routes via Google OR-Tools; and a spatial driver allocation service discovers nearby candidates and manages time-limited offers using CP-SAT optimization. Persisted outbox events and stop transitions support transparent customer tracking and operational oversight.
+
+The primary engineering contribution of the project is uniting transactional inventory control, spatial route optimization, fair driver dispatch, and role-specific workspaces inside one cohesive system. Moving from a functional prototype to a production-grade platform will require enforcing road-matrix routing providers, completing payment refund reconciliation, adding reservation expiry controls, instrumenting full observability, and validating system throughput under realistic load testing.
+
+\vspace{6pt}
+\hrule
+\vspace{6pt}
+{\small\color{muted}\textbf{Repository guide:} \texttt{app/ui.py} (browser workflows), \texttt{app/fulfillment.py} (checkout fulfillment and route jobs), \texttt{app/optimizer.py} (OR-Tools route solver), \texttt{app/driver\_allocation.py} (driver discovery and offers), \texttt{app/allocation.py} (CP-SAT fair matching), \texttt{app/worker.py} (background job processing), \texttt{app/payments.py} and \texttt{app/notifications.py} (provider adapters), \texttt{schema.sql} and \texttt{migrations/} (PostgreSQL/PostGIS schema).}
+
+\end{document}

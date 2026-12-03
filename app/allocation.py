@@ -22,7 +22,7 @@ def solve_fair_allocation(
         if not candidate.available:
             continue
         quote = pay_quotes[candidate.pay_quote_id]
-        if quote["task_id"] != candidate.task_id:
+        if UUID(str(quote["task_id"])) != candidate.task_id:
             raise ValueError("Pay quote task does not match allocation candidate task")
         if not quote["target_met"] and not task_by_id[candidate.task_id].allow_target_miss:
             continue

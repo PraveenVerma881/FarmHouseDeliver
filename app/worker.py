@@ -13,6 +13,11 @@ from uuid import UUID, uuid4
 import asyncpg
 
 from app.db import open_pool
+from app.driver_allocation import (
+    allocate_driver_for_planning_job,
+    process_expired_offers,
+    process_pending_allocations,
+)
 from app.notifications import configured_channels, deliver_order_notification
 from app.optimizer import solve_routing_problem
 from app.schemas import PlanningJobCreate
@@ -21,7 +26,10 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 LOGGER = logging.getLogger("fresh_produce_planner")
 
 
-async def claim_job(pool: asyncpg.Pool) -> tuple[UUID, dict[str, Any]] | None:
+async def claim_job(
+    pool: asyncpg.Pool,
+    planning_job_id: UUID | None = None,
+) -> tuple[UUID, dict[str, Any]] | None:
     async with pool.acquire() as connection:
         async with connection.transaction():
             await connection.execute(
@@ -29,17 +37,21 @@ async def claim_job(pool: asyncpg.Pool) -> tuple[UUID, dict[str, Any]] | None:
                 UPDATE planning_jobs
                 SET status = 'queued', updated_at = now()
                 WHERE status = 'running' AND updated_at < now() - interval '10 minutes'
-                """
+                  AND ($1::uuid IS NULL OR id = $1)
+                """,
+                planning_job_id,
             )
             job = await connection.fetchrow(
                 """
                 SELECT id, payload
                 FROM planning_jobs
                 WHERE status = 'queued'
+                  AND ($1::uuid IS NULL OR id = $1)
                 ORDER BY created_at, id
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
-                """
+                """,
+                planning_job_id,
             )
             if job is None:
                 return None
@@ -93,110 +105,41 @@ async def persist_result(
                             stop_result["arrival_minute"],
                         )
 
-                # Every route is assigned to the driver selected as its vehicle.
-                # A transparent rate card provides the first pay offer; operators
-                # can calibrate these environment rates for their market.
-                automatic_assignments = []
                 for route in result["routes"]:
                     route_stops = route.get("stops", [])
                     if not route_stops:
                         continue
-                    driver_id = UUID(route["vehicle_id"])
-                    driver_active = await connection.fetchval(
-                        "SELECT EXISTS(SELECT 1 FROM platform_users WHERE id=$1 AND role='driver' AND is_active)",
-                        driver_id,
-                    )
-                    if not driver_active:
-                        continue
-                    distance_km = int(route.get("distance_metres", 0)) / 1000
-                    minutes = int(route.get("drive_minutes", 0)) + int(route.get("service_minutes", 0))
-                    compensation = min(100_000, int(os.getenv("DRIVER_PAY_BASE_CENTS", "3000"))
-                                       + int(distance_km * int(os.getenv("DRIVER_PAY_PER_KM_CENTS", "1000")))
-                                       + minutes * int(os.getenv("DRIVER_PAY_PER_MINUTE_CENTS", "150")))
-                    task_id = UUID(route_stops[0]["stop_id"])
-                    quote_id = uuid4()
-                    assignment_id = uuid4()
-                    quote = {
-                        "task_id": str(task_id), "model_version": "automatic-rate-card-v1",
-                        "offered_compensation_cents": compensation,
-                        "offered_compensation_currency": round(compensation / 100, 2),
-                        "predicted_acceptance_minutes": 15, "target_acceptance_minutes": 30,
-                        "target_met": True, "warning": "Compensation is generated from the configured route rate card; response time is a placeholder until locally calibrated.",
-                    }
-                    quote_input = json.dumps({"job_id": str(job_id), "task_id": str(task_id), "driver_id": str(driver_id), "compensation": compensation}, sort_keys=True)
-                    quote_key = f"auto-pay:{job_id}:{driver_id}"
-                    if not automatic_assignments:
-                        await connection.execute(
-                            "INSERT INTO allocation_runs(id,idempotency_key,request_hash,status,result) VALUES($1,$2,$3,'optimal',$4::jsonb)",
-                            job_id, f"auto-allocation:{job_id}", hashlib.sha256(str(job_id).encode()).hexdigest(), json.dumps({"status":"optimal","assignments":[]} ),
-                        )
-                    await connection.execute(
-                        """INSERT INTO pay_quotes(id,task_id,idempotency_key,request_hash,model_version,calibration,context,
-                           offered_compensation_cents,predicted_acceptance_minutes,target_acceptance_minutes,target_met,result)
-                           VALUES($1,$2,$3,$4,'automatic-rate-card-v1',$5::jsonb,$6::jsonb,$7,15,30,true,$8::jsonb)""",
-                        quote_id, task_id, quote_key, hashlib.sha256(quote_input.encode()).hexdigest(),
-                        json.dumps({"basis": "route rate card", "currency": "INR"}),
-                        json.dumps({"distance_metres": route.get("distance_metres", 0), "drive_minutes": route.get("drive_minutes", 0), "service_minutes": route.get("service_minutes", 0)}),
-                        compensation, json.dumps(quote),
-                    )
-                    automatic_assignments.append({
-                        "assignment_id": str(assignment_id), "task_id": str(task_id),
-                        "driver_id": str(driver_id), "pay_quote_id": str(quote_id),
-                        "compensation_cents": compensation,
-                    })
-                    await connection.execute(
-                        """INSERT INTO driver_task_assignments(id,allocation_run_id,task_id,driver_id,pay_quote_id,
-                           compensation_cents,predicted_acceptance_minutes,fit_score)
-                           VALUES($1,$2,$3,$4,$5,$6,15,100)""",
-                        assignment_id, job_id, task_id, driver_id, quote_id, compensation,
-                    )
-                    await connection.execute(
-                        """INSERT INTO outbox_events(aggregate_type,aggregate_id,event_type,payload)
-                           VALUES('driver_assignment',$1,'driver.assignment_offered',$2::jsonb)""",
-                        assignment_id,
-                        json.dumps({"assignment_id": str(assignment_id), "driver_id": str(driver_id), "planning_job_id": str(job_id)}),
-                    )
-                    await connection.execute(
-                        "UPDATE route_stops SET status='offered',updated_at=now() WHERE planning_job_id=$1 AND vehicle_id=$2",
-                        job_id, driver_id,
-                    )
-                    route_orders={UUID(stop['order_id']) for stop in route_stops if stop.get('order_id')}
-                    wait_minutes=max(0,int((request.problem.planning_start_at-datetime.now(timezone.utc)).total_seconds()/60))
-                    eta=wait_minutes+int(route.get('drive_minutes',0))+int(route.get('service_minutes',0))
+                    route_orders = {UUID(stop['order_id']) for stop in route_stops if stop.get('order_id')}
+                    distance = int(route.get('distance_metres', 0))
                     for order_id in route_orders:
-                        item_quote=await connection.fetchrow("""SELECT ord.items_subtotal_paise item_total,ord.platform_fee_paise platform_fee,
-                            coalesce(bool_and(offer.unit_price_paise>0),false) all_priced
-                            FROM orders ord LEFT JOIN vendor_commitments vc ON vc.order_id=ord.id AND vc.status='confirmed'
-                            LEFT JOIN produce_offers offer ON offer.id=vc.offer_id
-                            WHERE ord.id=$1 GROUP BY ord.items_subtotal_paise,ord.platform_fee_paise""",order_id)
-                        distance=int(route.get('distance_metres',0))
-                        delivery_fee=int(os.getenv('DELIVERY_BASE_FEE_PAISE','3000'))+((distance*int(os.getenv('DELIVERY_PER_KM_PAISE','500'))+999)//1000)
-                        total=int(item_quote['item_total'] or 0)+int(item_quote['platform_fee'] or 0)+delivery_fee if item_quote['all_priced'] else None
-                        await connection.execute("UPDATE orders SET estimated_total_paise=$4,delivery_fee_paise=$5,estimated_delivery_minutes=$2,estimated_route_distance_m=$3,updated_at=now() WHERE id=$1",order_id,eta,distance,total,delivery_fee)
-                if automatic_assignments:
-                    allocation_payload = {"allocation_run_id": str(job_id), "status": "optimal", "assignments": automatic_assignments}
-                    await connection.execute(
-                        "UPDATE allocation_runs SET result=$2::jsonb WHERE id=$1",
-                        job_id, json.dumps(allocation_payload),
-                    )
-                order_ids = {stop.order_id for stop in request.problem.stops if stop.order_id is not None}
-                if not automatic_assignments:
-                    for order_id in order_ids:
-                        old=await connection.fetchval("UPDATE orders SET status='needs_review',updated_at=now() WHERE id=$1 AND status='planning' RETURNING status", order_id)
-                        if old:
-                            await connection.execute("INSERT INTO order_status_events(order_id,old_status,new_status,note) VALUES($1,'planning','needs_review','No active driver could be assigned to the route')",order_id)
-                elif order_ids:
-                    for order_id in order_ids:
+                        item_quote = await connection.fetchrow(
+                            """SELECT ord.items_subtotal_paise item_total, ord.platform_fee_paise platform_fee,
+                               coalesce(bool_and(offer.unit_price_paise > 0), false) all_priced
+                               FROM orders ord
+                               LEFT JOIN vendor_commitments vc ON vc.order_id = ord.id AND vc.status = 'confirmed'
+                               LEFT JOIN produce_offers offer ON offer.id = vc.offer_id
+                               WHERE ord.id = $1
+                               GROUP BY ord.items_subtotal_paise, ord.platform_fee_paise""",
+                            order_id,
+                        )
+                        delivery_fee = int(os.getenv('DELIVERY_BASE_FEE_PAISE', '3000')) + ((distance * int(os.getenv('DELIVERY_PER_KM_PAISE', '500')) + 999) // 1000)
+                        total = int(item_quote['item_total'] or 0) + int(item_quote['platform_fee'] or 0) + delivery_fee if item_quote and item_quote['all_priced'] else None
                         await connection.execute(
-                            "INSERT INTO outbox_events(aggregate_type,aggregate_id,event_type,payload) VALUES('order',$1,'order.driver_offers_created',$2::jsonb)",
-                            order_id, json.dumps({"order_id": str(order_id), "assignment_count": len(automatic_assignments)}),
+                            """UPDATE orders
+                               SET estimated_total_paise = $2,
+                                   delivery_fee_paise = $3,
+                                   estimated_route_distance_m = $4,
+                                   driver_allocation_status = 'searching',
+                                   updated_at = now()
+                               WHERE id = $1""",
+                            order_id, total, delivery_fee, distance,
                         )
             else:
                 order_ids = {stop.order_id for stop in request.problem.stops if stop.order_id is not None}
                 for order_id in order_ids:
-                    old=await connection.fetchval("UPDATE orders SET status='needs_review',updated_at=now() WHERE id=$1 AND status='planning' RETURNING status", order_id)
+                    old = await connection.fetchval("UPDATE orders SET status='needs_review',updated_at=now() WHERE id=$1 AND status='planning' RETURNING status", order_id)
                     if old:
-                        await connection.execute("INSERT INTO order_status_events(order_id,old_status,new_status,note) VALUES($1,'planning','needs_review',$2)",order_id,f"Automatic route planning {result['status']}: {result.get('message','')[:400]}")
+                        await connection.execute("INSERT INTO order_status_events(order_id,old_status,new_status,note) VALUES($1,'planning','needs_review',$2)", order_id, f"Automatic route planning {result['status']}: {result.get('message','')[:400]}")
 
             await connection.execute(
                 """
@@ -218,10 +161,12 @@ async def persist_result(
                 f"planning.{result['status']}",
                 json.dumps({"planning_job_id": str(job_id), "status": result["status"]}),
             )
+            if result["status"] == "succeeded":
+                await allocate_driver_for_planning_job(connection, job_id)
 
 
-async def process_one_job(pool: asyncpg.Pool) -> bool:
-    claimed = await claim_job(pool)
+async def process_one_job(pool: asyncpg.Pool, planning_job_id: UUID | None = None) -> bool:
+    claimed = await claim_job(pool, planning_job_id)
     if claimed is None:
         return False
     job_id, payload = claimed
@@ -324,10 +269,12 @@ async def run_worker(once: bool, poll_interval_seconds: float) -> None:
     try:
         while True:
             processed = await process_one_job(pool)
+            expired = await process_expired_offers(pool)
+            retried = await process_pending_allocations(pool)
             notified = await process_one_notification(pool)
             if once:
                 return
-            if not processed and not notified:
+            if not processed and not expired and not retried and not notified:
                 await asyncio.sleep(poll_interval_seconds)
     finally:
         await pool.close()

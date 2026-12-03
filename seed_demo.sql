@@ -54,6 +54,43 @@ ON CONFLICT (id) DO UPDATE SET
     farm_id = EXCLUDED.farm_id,
     is_active = EXCLUDED.is_active;
 
+INSERT INTO platform_users (id, full_name, email, phone, role, is_active)
+VALUES
+    ('30000000-0000-4000-8000-000000000011', 'Demo Driver 1', 'driver01@example.invalid', '+19995550201', 'driver', true),
+    ('30000000-0000-4000-8000-000000000012', 'Demo Driver 2', 'driver02@example.invalid', '+19995550202', 'driver', true)
+ON CONFLICT (id) DO UPDATE SET
+    full_name = EXCLUDED.full_name,
+    email = EXCLUDED.email,
+    phone = EXCLUDED.phone,
+    role = EXCLUDED.role,
+    is_active = EXCLUDED.is_active;
+
+INSERT INTO vehicles (id, label, vehicle_type, capacity_kg, is_active)
+VALUES
+    ('50000000-0000-4000-8000-000000000001', 'Demo Driver 1 Van', 'van', 500, true),
+    ('50000000-0000-4000-8000-000000000002', 'Demo Driver 2 Van', 'van', 500, true)
+ON CONFLICT (id) DO UPDATE SET
+    label = EXCLUDED.label,
+    vehicle_type = EXCLUDED.vehicle_type,
+    capacity_kg = EXCLUDED.capacity_kg,
+    is_active = EXCLUDED.is_active;
+
+INSERT INTO driver_profiles (
+    driver_id, vehicle_id, is_available, max_concurrent_tasks, active_task_count,
+    home_location, customer_display_name
+)
+VALUES
+    ('30000000-0000-4000-8000-000000000011', '50000000-0000-4000-8000-000000000001', true, 1, 0,
+     ST_SetSRID(ST_MakePoint(77.5830, 12.9250), 4326)::geography, 'Demo Driver 1'),
+    ('30000000-0000-4000-8000-000000000012', '50000000-0000-4000-8000-000000000002', true, 1, 0,
+     ST_SetSRID(ST_MakePoint(77.5680, 12.9430), 4326)::geography, 'Demo Driver 2')
+ON CONFLICT (driver_id) DO UPDATE SET
+    vehicle_id = EXCLUDED.vehicle_id,
+    is_available = EXCLUDED.is_available,
+    home_location = EXCLUDED.home_location,
+    customer_display_name = EXCLUDED.customer_display_name,
+    updated_at = now();
+
 WITH demo_products(name, base_quantity, base_price_paise) AS (
     VALUES
         ('Tomatoes', 45::numeric, 4500),

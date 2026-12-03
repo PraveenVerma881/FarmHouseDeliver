@@ -37,11 +37,18 @@ events for background work.
   FarmFresh reference. Visitors can browse and build a bag before signing in;
   checkout requires a customer account. Customers can type a delivery address
   or share a browser location pin, with delivery timing planned by operations.
+- Successful checkout opens a persistent customer order page at
+  `/ui/customer/orders/{order_id}`; order history links back to the same page.
+  It shows supply, route, driver-offer, pickup, and delivery progress, polling
+  the authorized order status endpoint without exposing driver account details
+  or pre-assignment locations.
 - Farmers and vendors maintain their available stock and prices and upload
   photos. Storefront checkout reserves matching stock and confirms supply from
   live inventory automatically. Drivers receive route offers, can accept or
   decline, view stop maps, and record delivery events.
-  Operations can review orders, demand, supply, quality, and team accounts.
+  Operations has separate overview, order, delivery-logistics, people/application,
+  and report sections. Farmers and delivery agents register themselves; operations
+  reviews applications instead of creating partner accounts or farms.
 - Sourcing, route-job creation, driver pay offers, and driver reoffers run from
   order and vendor events without pasting planning JSON. Checkout shows an
   estimated basket price and arrival time when location and seller prices exist.
@@ -49,8 +56,8 @@ events for background work.
   require an OSRM-compatible `ROUTING_BASE_URL`. Without road routing, local
   development uses a labelled straight-line ETA estimate.
 - The first platform owner can be created at `/ui/setup` without SQL. In
-  production, configure `OWNER_SETUP_KEY` for this one-time setup. The owner can
-  add farmer, vendor, and driver accounts through the operations dashboard.
+  production, configure `OWNER_SETUP_KEY` for this one-time setup. Farmers and
+  delivery agents apply from `/ui/login`; operations approves their applications.
   Configure SMTP and Twilio for actual OTP delivery outside local development.
 - Local run and account-bootstrap instructions are in [README_RUN.md](README_RUN.md).
 
@@ -78,9 +85,32 @@ events for background work.
     breakdown and cash-on-delivery payment status fields.
 13. Apply `migrations/009_payments_tracking_notifications.sql` for online
     payment, live tracking, and notification delivery records.
-14. From this directory run `uvicorn app.main:app --reload`.
-15. In a separate process, run `python -m app.worker` to process planning jobs.
-16. Open `/ui` for the storefront, `/docs` for the API contract, and `/health` to
+14. Apply `migrations/010_automatic_driver_allocation.sql` for separate
+    `vehicles` and `driver_profiles`, PostGIS driver discovery, offer expiry,
+    and order-level automatic allocation tracking.
+15. Apply `migrations/011_customer_driver_display_name.sql` to let drivers
+    explicitly choose the display name customers see after accepting a route.
+
+### Automatic Driver Allocation Configuration
+
+- `DRIVER_SEARCH_INITIAL_RADIUS_M` (default `5000`): Initial PostGIS search radius in metres around the route's first pickup.
+- `DRIVER_SEARCH_MAX_RADIUS_M` (default `50000`): Maximum allowed search radius in metres; drivers outside this limit are never assigned.
+- `DRIVER_SEARCH_EXPANSION_POLICY` (default `exponential`): Controlled radius expansion strategy when no eligible driver is found (`exponential`, `linear`, or `none`).
+- `DRIVER_SEARCH_EXPANSION_FACTOR` (default `2.0`): Multiplier per expansion step when policy is `exponential`.
+- `DRIVER_OFFER_EXPIRY_SECONDS` (default `180`): Seconds before an unanswered driver offer expires and triggers reallocation.
+- `DRIVER_ALLOCATION_RETRY_SECONDS` (default `30`): Retry interval for orders in `pending_driver` state.
+- `ORDER_STATUS_POLL_INTERVAL_MS` (default `7000`, clamped to 5000–30000): Customer order-page status refresh interval in milliseconds.
+
+### Automation Boundaries
+
+- **Fully Automated**: Storefront inventory reservation, OR-Tools route planning, PostGIS + road-matrix driver discovery with controlled radius expansion, CP-SAT fair allocation (`app/allocation.py`), pay-quote generation, offer creation, outbox notification seeding, offer expiry & automatic reassignment, `pending_driver` retries, and atomic capacity release on completion/cancellation.
+- **External Provider Configuration**: Road-network distance/duration matrices (`ROUTING_BASE_URL` for OSRM; otherwise a labeled 1.3x straight-line 25 km/h fallback is used), email/SMS notifications (`SMTP_*` / `TWILIO_*`; otherwise logged to console in development), address geocoding (`GEOCODER_URL`), and online payments (`RAZORPAY_*`).
+- **Manual Actions**: Drivers must save a dispatch location from their dashboard before they can receive nearby route offers. A live driver location is preferred for 15 minutes; after that, discovery falls back to the saved dispatch location. Drivers accept/decline route offers, record stop-level events, and control live GPS sharing; operations reviews `needs_review` orders.
+
+The database-backed automatic-allocation lifecycle test uses `TEST_DATABASE_URL` and requires a disposable database with all migrations applied. Do not point it at a shared or production database.
+16. From this directory run `uvicorn app.main:app --reload`.
+17. In a separate process, run `python -m app.worker` to process planning jobs.
+18. Open `/ui` for the storefront, `/docs` for the API contract, and `/health` to
     check the database. See [README_RUN.md](README_RUN.md) for account setup and
     local OTP instructions.
 

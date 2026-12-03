@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.db import get_connection, open_pool
+from app.driver_allocation import release_driver_capacity_for_order, respond_to_assignment_atomic
 from app.cache import open_cache
 from app.allocation import solve_fair_allocation
 from app.pricing import calculate_pay_quote
@@ -756,46 +757,19 @@ async def respond_to_driver_assignment(
                 raise HTTPException(status_code=404, detail="Driver assignment not found")
             return {**json_record(row), "replayed": True}
 
-        row = await connection.fetchrow(
-            """
-            UPDATE driver_task_assignments
-            SET status = $2
-            WHERE id = $1 AND status = 'offered'
-            RETURNING id, task_id, driver_id, status
-            """,
-            assignment_id,
-            payload.status.value,
-        )
-        if row is None:
-            exists = await connection.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM driver_task_assignments WHERE id = $1)",
-                assignment_id,
+        try:
+            row = await respond_to_assignment_atomic(
+                connection,
+                assignment_id=assignment_id,
+                new_status=payload.status.value,
+                note=payload.note,
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
             )
-            if not exists:
-                raise HTTPException(status_code=404, detail="Driver assignment not found")
-            raise HTTPException(status_code=409, detail="Assignment has already been answered")
-        await connection.execute(
-            "UPDATE route_stops SET status = $2, updated_at = now() WHERE task_id = $1 AND status = 'offered'",
-            row["task_id"],
-            "assigned" if payload.status.value == "accepted" else "planned",
-        )
-        await connection.execute(
-            """
-            INSERT INTO outbox_events (
-                aggregate_type, aggregate_id, event_type, payload, idempotency_key, request_hash
-            ) VALUES ('driver_assignment', $1, $2, $3::jsonb, $4, $5)
-            """,
-            assignment_id,
-            f"driver.assignment_{payload.status.value}",
-            json.dumps({
-                "assignment_id": str(assignment_id),
-                "driver_id": str(row["driver_id"]),
-                "status": payload.status.value,
-                "note": payload.note,
-            }),
-            idempotency_key,
-            request_hash,
-        )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {**json_record(row), "replayed": False}
 
 
@@ -890,13 +864,45 @@ async def create_driver_event(
                 raise HTTPException(status_code=409, detail="Idempotency-Key conflict")
             inserted = existing
         else:
+            stop_state = await connection.fetchrow(
+                "SELECT order_id,stop_type,status FROM route_stops WHERE id=$1",
+                stop_id,
+            )
+            if not stop_state:
+                raise HTTPException(status_code=404, detail="Route stop not found")
+            if stop_state["status"] in {"delivered", "failed", "quality_rejected"}:
+                raise HTTPException(status_code=409, detail="This stop is already complete")
+            if payload.event_type.value == "picked_up" and stop_state["stop_type"] != "pickup":
+                raise HTTPException(status_code=409, detail="Only a farm pickup stop can be confirmed as picked up")
+            if payload.event_type.value == "delivered":
+                if stop_state["stop_type"] != "delivery":
+                    raise HTTPException(status_code=409, detail="Only a delivery stop can be marked delivered")
+                pickups_left = await connection.fetchval(
+                    "SELECT count(*) FROM route_stops WHERE order_id=$1 AND stop_type='pickup' AND status<>'picked_up'",
+                    stop_state["order_id"],
+                )
+                if pickups_left:
+                    raise HTTPException(status_code=409, detail="Confirm all farm pickups before marking this delivery complete")
             await connection.execute(
                 "UPDATE route_stops SET status = $2, updated_at = now() WHERE id = $1",
                 stop_id,
                 payload.event_type.value,
             )
+            if payload.event_type.value == "picked_up":
+                order_id = stop_state["order_id"]
+                if order_id is not None:
+                    pickups_left = await connection.fetchval(
+                        "SELECT count(*) FROM route_stops WHERE order_id=$1 AND stop_type='pickup' AND status<>'picked_up'",
+                        order_id,
+                    )
+                    previous = None
+                    if not pickups_left:
+                        previous = await connection.fetchval("UPDATE orders SET status='dispatched', updated_at=now() WHERE id=$1 AND status='planning' RETURNING status", order_id)
+                    if previous:
+                        await connection.execute("INSERT INTO order_status_events(order_id,old_status,new_status,note) VALUES($1,'planning','dispatched','Driver confirmed pickup')", order_id)
+                        await connection.execute("INSERT INTO outbox_events(aggregate_type,aggregate_id,event_type,payload) VALUES('order',$1,'order.dispatched',$2::jsonb)", order_id, json.dumps({"order_id":str(order_id)}))
             if payload.event_type.value == "delivered":
-                order_id = await connection.fetchval("SELECT order_id FROM route_stops WHERE id=$1", stop_id)
+                order_id = stop_state["order_id"]
                 if order_id is not None:
                     remaining = await connection.fetchval("SELECT count(*) FROM route_stops WHERE order_id=$1 AND stop_type='delivery' AND status <> 'delivered'", order_id)
                     if remaining == 0:
@@ -904,6 +910,11 @@ async def create_driver_event(
                         if previous:
                             await connection.execute("INSERT INTO order_status_events(order_id,old_status,new_status,note) VALUES($1,'dispatched','delivered','All delivery stops completed')", order_id)
                             await connection.execute("INSERT INTO outbox_events(aggregate_type,aggregate_id,event_type,payload) VALUES('order',$1,'order.delivered',$2::jsonb)", order_id, json.dumps({"order_id":str(order_id)}))
+                        await release_driver_capacity_for_order(connection, order_id, "completed")
+            if payload.event_type.value == "failed":
+                order_id = stop_state["order_id"]
+                if order_id is not None:
+                    await release_driver_capacity_for_order(connection, order_id, "cancelled")
             await connection.execute(
                 """
                 INSERT INTO outbox_events (aggregate_type, aggregate_id, event_type, payload)

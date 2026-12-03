@@ -116,7 +116,7 @@ async def road_matrices(locations: list[tuple[float, float]]) -> tuple[list[list
         fallback_provider="straight-line development estimate (1.3x distance, 25 km/h)"
 
     metres = [[0 if i == j else int(haversine_metres(a, b) * 1.3) for j, b in enumerate(locations)] for i, a in enumerate(locations)]
-    minutes = [[0 if i == j else max(1, int(d / (25_000 / 60))) for d in row] for i, row in enumerate(metres)]
+    minutes = [[0 if i == j else max(1, int(d / (25_000 / 60))) for j, d in enumerate(row)] for i, row in enumerate(metres)]
     return minutes, metres, fallback_provider
 
 
@@ -166,9 +166,11 @@ async def queue_order_route(connection: asyncpg.Connection, order_id: UUID) -> U
         await connection.execute("INSERT INTO order_status_events(order_id,old_status,new_status,note) VALUES($1,'sourcing','confirmed','All vendor supply confirmed')", order_id)
     if order["delivery_point"] is None:
         return None
-    drivers = await connection.fetch("SELECT id FROM platform_users WHERE role='driver' AND is_active ORDER BY created_at,id LIMIT 50")
-    if not drivers:
-        return None
+    vehicle_rows = await connection.fetch(
+        "SELECT id, capacity_kg FROM vehicles WHERE is_active = true ORDER BY capacity_kg DESC, created_at ASC LIMIT 20"
+    )
+    if not vehicle_rows:
+        vehicle_rows = [{"id": uuid4(), "capacity_kg": Decimal(os.getenv("DRIVER_VEHICLE_CAPACITY_KG", "500"))}]
 
     destination = await connection.fetchrow(
         "SELECT ST_Y(delivery_point::geometry) latitude,ST_X(delivery_point::geometry) longitude FROM orders WHERE id=$1",
@@ -200,12 +202,12 @@ async def queue_order_route(connection: asyncpg.Connection, order_id: UUID) -> U
     now = datetime.now(timezone.utc) + timedelta(minutes=5)
     vehicles = [VehicleInput(
         vehicle_id=row["id"], start_location_index=0, end_location_index=0,
-        capacity_kg=Decimal(os.getenv("DRIVER_VEHICLE_CAPACITY_KG", "500")),
+        capacity_kg=Decimal(row["capacity_kg"]),
         shift_start_minute=0, shift_end_minute=1440,
         fixed_cost_cents=int(os.getenv("DRIVER_FIXED_COST_CENTS", "0")),
         cost_per_km_cents=int(os.getenv("DRIVER_COST_PER_KM_CENTS", "0")),
         cost_per_minute_cents=int(os.getenv("DRIVER_COST_PER_MINUTE_CENTS", "0")),
-    ) for row in drivers]
+    ) for row in vehicle_rows]
     problem = RoutingProblem(
         planning_start_at=now, travel_matrix_provider=provider, travel_matrix_generated_at=datetime.now(timezone.utc),
         locations=[LocationInput(latitude=lat, longitude=lon) for lat, lon in locations],
@@ -223,7 +225,7 @@ async def queue_order_route(connection: asyncpg.Connection, order_id: UUID) -> U
         "INSERT INTO planning_jobs(id,status,idempotency_key,request_hash,payload) VALUES($1,'queued',$2,$3,$4::jsonb)",
         job_id, key, digest, serialized,
     )
-    await connection.execute("UPDATE orders SET status='planning',planning_job_id=$2,updated_at=now() WHERE id=$1", order_id, job_id)
+    await connection.execute("UPDATE orders SET status='planning',driver_allocation_status='searching',planning_job_id=$2,updated_at=now() WHERE id=$1", order_id, job_id)
     await connection.execute(
         "INSERT INTO order_status_events(order_id,old_status,new_status,note) VALUES($1,$2,'planning','Vendor supply confirmed; route queued automatically')",
         order_id, order["status"],

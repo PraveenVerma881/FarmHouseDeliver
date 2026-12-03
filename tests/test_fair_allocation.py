@@ -86,6 +86,37 @@ def test_allocator_never_exceeds_driver_capacity() -> None:
     assert len(result["unassigned_task_ids"]) == 1
 
 
+def test_allocator_accepts_serialized_uuid_in_pay_quote() -> None:
+    task_id = uuid4()
+    driver_id = uuid4()
+    quote_id = uuid4()
+    request = DriverAllocationRequest(
+        tasks=[AllocationTaskInput(task_id=task_id, compensation_budget_cents=2000)],
+        drivers=[AllocationDriverInput(driver_id=driver_id)],
+        candidates=[
+            AllocationCandidateInput(
+                task_id=task_id,
+                driver_id=driver_id,
+                pay_quote_id=quote_id,
+                fit_score=100,
+            )
+        ],
+    )
+    quote = {
+        quote_id: {
+            "task_id": str(task_id),
+            "offered_compensation_cents": 1000,
+            "predicted_acceptance_minutes": 10.0,
+            "target_met": True,
+        }
+    }
+
+    result = solve_fair_allocation(request, quote)
+
+    assert result["assigned_count"] == 1
+    assert result["assignments"][0]["task_id"] == str(task_id)
+
+
 def test_unmet_quote_target_is_not_allocated_without_opt_in() -> None:
     task_id = uuid4()
     driver_id = uuid4()
